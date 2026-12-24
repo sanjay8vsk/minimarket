@@ -1,0 +1,34 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: sleep infinity
+    volumes:
+      - .:/workspaces/minimarket:cached
+    working_dir: /workspaces/minimarket
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      APP_ENV: development
+      HTTP_ADDR: :8080
+      DATABASE_URL: postgres://minimarket:minimarket_dev_password@db:5432/minimarket?sslmode=disable
+
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: minimarket
+      POSTGRES_USER: minimarket
+      POSTGRES_PASSWORD: minimarket_dev_password
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U minimarket -d minimarket"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+volumes:
+  postgres_data:

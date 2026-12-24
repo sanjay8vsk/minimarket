@@ -1,0 +1,19 @@
+{
+  "name": "MiniMarket Go",
+  "dockerComposeFile": "../docker-compose.yml",
+  "service": "app",
+  "workspaceFolder": "/workspaces/minimarket",
+  "forwardPorts": [8080, 5432],
+  "postCreateCommand": "go version && go mod download",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "golang.go",
+        "ms-azuretools.vscode-docker",
+        "mtxr.sqltools",
+        "mtxr.sqltools-driver-pg"
+      ]
+    }
+  },
+  "remoteUser": "vscode"
+}

@@ -1,0 +1,11 @@
+/bin/
+/dist/
+/tmp/
+*.test
+*.out
+.env
+.env.*
+!.env.example
+.DS_Store
+.vscode/
+.idea/

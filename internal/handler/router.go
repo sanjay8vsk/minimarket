@@ -6,11 +6,12 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // NewRouter returns the HTTP handler for the API, with the shared middleware
 // already set up.
-func NewRouter() http.Handler {
+func NewRouter(pool *pgxpool.Pool) http.Handler {
 	r := chi.NewRouter()
 
 	// Order matters: Logger uses the request ID set before it, and it
@@ -18,6 +19,9 @@ func NewRouter() http.Handler {
 	r.Use(middleware.RequestID)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
+
+	r.Get("/health", health)
+	r.Get("/ready", NewReadyHandler(pool))
 
 	return r
 }

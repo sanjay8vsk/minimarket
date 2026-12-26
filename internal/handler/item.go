@@ -5,7 +5,9 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -14,7 +16,13 @@ import (
 	"github.com/sanjay8vsk/minimarket/internal/item"
 )
 
-const maxTitleLength = 200
+const (
+	maxTitleLength       = 200
+	maxDescriptionLength = 5000
+
+	defaultLimit = 20
+	maxLimit     = 100
+)
 
 var (
 	uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`)
@@ -78,6 +86,8 @@ func (req createItemRequest) validate() (item.NewItem, error) {
 		return in, errors.New("title must not be longer than 200 characters")
 	case in.Description == "":
 		return in, errors.New("description is required")
+	case utf8.RuneCountInString(in.Description) > maxDescriptionLength:
+		return in, errors.New("description must not be longer than 5000 characters")
 	case strings.ContainsRune(in.Title+in.Description, 0):
 		// PostgreSQL text cannot store this character.
 		return in, errors.New("title and description must not contain a null character")
@@ -87,4 +97,61 @@ func (req createItemRequest) validate() (item.NewItem, error) {
 		return in, errors.New("price must be a positive number with at most 10 digits before the decimal point and 2 after")
 	}
 	return in, nil
+}
+
+// itemLister is the part of item.Repository that listItems needs.
+type itemLister interface {
+	List(ctx context.Context, limit, offset int) ([]item.Item, error)
+}
+
+func listItems(items itemLister) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		limit, offset, err := parsePage(r.URL.RawQuery)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+
+		found, err := items.List(r.Context(), limit, offset)
+		if err != nil {
+			log.Printf("[%s] list items: %v", middleware.GetReqID(r.Context()), err)
+			writeError(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+		if found == nil {
+			found = []item.Item{} // a nil slice would become null in JSON
+		}
+		writeJSON(w, http.StatusOK, found)
+	}
+}
+
+// parsePage reads limit and offset from the query string.
+func parsePage(rawQuery string) (limit, offset int, err error) {
+	query, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return 0, 0, errors.New("query string is not valid")
+	}
+	limit, err = pageParam(query, "limit", defaultLimit)
+	if err != nil || limit < 1 || limit > maxLimit {
+		return 0, 0, errors.New("limit must be a whole number from 1 to 100")
+	}
+	offset, err = pageParam(query, "offset", 0)
+	if err != nil {
+		return 0, 0, errors.New("offset must be a whole number of 0 or more")
+	}
+	return limit, offset, nil
+}
+
+// pageParam returns the fallback if the parameter is missing. An empty,
+// repeated or signed value is an error.
+func pageParam(query url.Values, name string, fallback int) (int, error) {
+	values, ok := query[name]
+	if !ok {
+		return fallback, nil
+	}
+	if len(values) != 1 {
+		return 0, errors.New("parameter is repeated")
+	}
+	n, err := strconv.ParseUint(values[0], 10, 63) // 63 bits always fit in an int64
+	return int(n), err
 }

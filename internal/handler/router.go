@@ -25,7 +25,9 @@ func NewRouter(pool *pgxpool.Pool) http.Handler {
 	r.Get("/health", health)
 	r.Get("/ready", NewReadyHandler(pool))
 
-	r.Post("/api/v1/items", createItem(item.NewRepository(pool)))
+	items := item.NewRepository(pool)
+	r.Get("/api/v1/items", listItems(items))
+	r.Post("/api/v1/items", createItem(items))
 
 	return r
 }

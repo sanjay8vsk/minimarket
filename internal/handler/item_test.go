@@ -20,6 +20,10 @@ type fakeItems struct {
 	err   error
 	calls int
 	got   item.NewItem
+
+	list          []item.Item
+	ctx           context.Context
+	limit, offset int
 }
 
 func (f *fakeItems) Create(_ context.Context, in item.NewItem) (item.Item, error) {
@@ -93,6 +97,7 @@ func TestCreateItem_Success(t *testing.T) {
 func TestCreateItem_ValidLimits(t *testing.T) {
 	tests := []struct{ name, field, value string }{
 		{"200 characters", "title", strings.Repeat("å", 200)},
+		{"5000 character description", "description", strings.Repeat("å", 5000)},
 		{"smallest price", "price", "0.01"},
 		{"largest price", "price", "9999999999.99"},
 		{"whole price", "price", "650"},
@@ -118,6 +123,7 @@ func TestCreateItem_InvalidInput(t *testing.T) {
 		{"title too long", itemBody(t, "title", strings.Repeat("a", 201)), "title must not be longer"},
 		{"missing description", itemBody(t, "description", nil), "description is required"},
 		{"blank description", itemBody(t, "description", " \n "), "description is required"},
+		{"description too long", itemBody(t, "description", strings.Repeat("å", 5001)), "description must not be longer"},
 		{"null character", itemBody(t, "description", "a\x00b"), "null character"},
 		{"missing price", itemBody(t, "price", nil), "price is required"},
 		{"zero price", itemBody(t, "price", "0.00"), "price must be"},
@@ -175,6 +181,145 @@ func TestCreateItem_DatabaseFailure(t *testing.T) {
 // Invalid input never reaches the database, so this can use a nil pool.
 func TestCreateItemRoute(t *testing.T) {
 	rec := postItem(NewRouter(nil), `{}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+}
+
+func (f *fakeItems) List(ctx context.Context, limit, offset int) ([]item.Item, error) {
+	f.calls++
+	f.ctx, f.limit, f.offset = ctx, limit, offset
+	return f.list, f.err
+}
+
+func getItems(h http.Handler, query string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/items"+query, nil))
+	return rec
+}
+
+func TestListItems_Page(t *testing.T) {
+	tests := []struct {
+		query                 string
+		wantLimit, wantOffset int
+	}{
+		{"", 20, 0},
+		{"?limit=1", 1, 0},
+		{"?limit=100", 100, 0},
+		{"?offset=0", 20, 0},
+		{"?offset=40", 20, 40},
+		{"?limit=5&offset=10", 5, 10},
+	}
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			items := &fakeItems{}
+			rec := getItems(listItems(items), tt.query)
+
+			if rec.Code != http.StatusOK {
+				t.Errorf("status = %d, want %d, body %s", rec.Code, http.StatusOK, rec.Body)
+			}
+			if items.limit != tt.wantLimit || items.offset != tt.wantOffset {
+				t.Errorf("limit, offset = %d, %d, want %d, %d", items.limit, items.offset, tt.wantLimit, tt.wantOffset)
+			}
+		})
+	}
+}
+
+func TestListItems_InvalidPage(t *testing.T) {
+	tests := []struct{ query, wantError string }{
+		{"?limit=0", "limit must be"},
+		{"?limit=-1", "limit must be"},
+		{"?limit=101", "limit must be"},
+		{"?limit=", "limit must be"},
+		{"?limit=ten", "limit must be"},
+		{"?limit=1.5", "limit must be"},
+		{"?limit=%2B5", "limit must be"},
+		{"?limit=99999999999999999999", "limit must be"},
+		{"?limit=5&limit=6", "limit must be"},
+		{"?offset=-1", "offset must be"},
+		{"?offset=", "offset must be"},
+		{"?offset=abc", "offset must be"},
+		{"?offset=99999999999999999999", "offset must be"},
+		{"?limit=%zz", "query string is not valid"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			items := &fakeItems{}
+			rec := getItems(listItems(items), tt.query)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+			}
+			if !strings.Contains(rec.Body.String(), tt.wantError) {
+				t.Errorf("body = %s, want it to contain %q", rec.Body, tt.wantError)
+			}
+			if items.calls != 0 {
+				t.Error("invalid input reached the repository")
+			}
+		})
+	}
+}
+
+func TestListItems_Response(t *testing.T) {
+	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	items := &fakeItems{list: []item.Item{
+		{ID: "b", SellerID: "s", Title: "Lamp", Description: "Old", Price: "5.00", Status: "available", CreatedAt: created},
+		{ID: "a", SellerID: "s", Title: "Bike", Description: "Red", Price: "90.50", Status: "available", CreatedAt: created},
+	}}
+	rec := getItems(listItems(items), "")
+
+	if rec.Code != http.StatusOK {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if got, want := rec.Header().Get("Content-Type"), "application/json"; got != want {
+		t.Errorf("Content-Type = %q, want %q", got, want)
+	}
+	want := `[{"id":"b","seller_id":"s","title":"Lamp","description":"Old","price":"5.00",` +
+		`"status":"available","created_at":"2026-01-02T03:04:05Z"},` +
+		`{"id":"a","seller_id":"s","title":"Bike","description":"Red","price":"90.50",` +
+		`"status":"available","created_at":"2026-01-02T03:04:05Z"}]`
+	if got := strings.TrimSpace(rec.Body.String()); got != want {
+		t.Errorf("body = %s\nwant   %s", got, want)
+	}
+}
+
+func TestListItems_Empty(t *testing.T) {
+	rec := getItems(listItems(&fakeItems{list: nil}), "")
+
+	if rec.Code != http.StatusOK {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if got := strings.TrimSpace(rec.Body.String()); got != "[]" {
+		t.Errorf("body = %s, want []", got)
+	}
+}
+
+func TestListItems_DatabaseFailure(t *testing.T) {
+	rec := getItems(listItems(&fakeItems{err: errors.New("secret database detail")}), "")
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
+	}
+	if got, want := strings.TrimSpace(rec.Body.String()), `{"error":"internal server error"}`; got != want {
+		t.Errorf("body = %s, want %s", got, want)
+	}
+}
+
+func TestListItems_PassesRequestContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	items := &fakeItems{}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/items", nil).WithContext(ctx)
+	listItems(items).ServeHTTP(httptest.NewRecorder(), req)
+
+	if items.ctx == nil || items.ctx.Err() == nil {
+		t.Error("the repository did not get the request context")
+	}
+}
+
+// Invalid input never reaches the database, so this can use a nil pool.
+func TestListItemsRoute(t *testing.T) {
+	rec := getItems(NewRouter(nil), "?limit=0")
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
 	}

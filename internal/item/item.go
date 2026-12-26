@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -52,4 +53,26 @@ func (r *Repository) Create(ctx context.Context, in NewItem) (Item, error) {
 		return Item{}, fmt.Errorf("insert item: %w", err)
 	}
 	return it, nil
+}
+
+// List returns items that are for sale, newest first. Items with the same
+// creation time are ordered by ID, so the order is always the same.
+func (r *Repository) List(ctx context.Context, limit, offset int) ([]Item, error) {
+	// items.id is the UUID column. A plain id would mean the text output column.
+	const query = `
+    SELECT id::text, seller_id::text, title, description, price::text, status, created_at
+    FROM items
+    WHERE status = 'available'
+    ORDER BY created_at DESC, items.id DESC
+    LIMIT $1 OFFSET $2`
+
+	rows, err := r.pool.Query(ctx, query, limit, offset)
+	if err != nil {
+		return nil, fmt.Errorf("list items: %w", err)
+	}
+	items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Item])
+	if err != nil {
+		return nil, fmt.Errorf("list items: %w", err)
+	}
+	return items, nil
 }

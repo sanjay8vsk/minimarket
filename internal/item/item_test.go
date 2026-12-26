@@ -1,0 +1,205 @@
+package item
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const testSellerID = "550e8400-e29b-41d4-a716-446655440000"
+
+// newTestRepository returns a repository for a new, empty schema in the
+// database at TEST_DATABASE_URL. The schema is deleted when the test ends.
+// These tests need a real PostgreSQL, because it does the filtering, ordering
+// and paging.
+func newTestRepository(t *testing.T) *Repository {
+	t.Helper()
+	databaseURL := os.Getenv("TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("TEST_DATABASE_URL is not set, skipping PostgreSQL test")
+	}
+	ctx := context.Background()
+	config, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	schema := fmt.Sprintf("minimarket_test_%d", time.Now().UnixNano())
+	admin, err := pgx.ConnectConfig(ctx, config.ConnConfig.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { admin.Close(ctx) })
+	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := admin.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+			t.Errorf("delete test schema %s: %v", schema, err)
+		}
+	})
+
+	// Every connection in the pool starts with this setting. The public schema
+	// is left out, so SQL can reach the normal tables only if it names public.
+	config.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close) // runs before the schema is deleted
+
+	migration, err := os.ReadFile("../../migrations/000001_create_items.up.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, string(migration)); err != nil {
+		t.Fatalf("run migration: %v", err)
+	}
+	return NewRepository(pool)
+}
+
+// addItem inserts an item with a chosen ID and time, which Create does not
+// allow. The title is also used to recognise the item.
+func addItem(t *testing.T, r *Repository, id int, title string, created time.Time, sold bool) {
+	t.Helper()
+	status, buyerID := "available", any(nil)
+	if sold {
+		status, buyerID = "sold", testSellerID
+	}
+	_, err := r.pool.Exec(context.Background(),
+		`INSERT INTO items (id, seller_id, buyer_id, title, description, price, status, created_at)
+    VALUES ($1, $2, $3, $4, 'Test', 1, $5, $6)`,
+		fmt.Sprintf("00000000-0000-0000-0000-%012d", id), testSellerID, buyerID, title, status, created)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func listTitles(t *testing.T, r *Repository, limit, offset int) []string {
+	t.Helper()
+	items, err := r.List(context.Background(), limit, offset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	titles := []string{}
+	for _, it := range items {
+		titles = append(titles, it.Title)
+	}
+	return titles
+}
+
+func TestList_FilterAndOrder(t *testing.T) {
+	r := newTestRepository(t)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	addItem(t, r, 5, "oldest", start, false)
+	addItem(t, r, 1, "newest", start.Add(2*time.Hour), false)
+	addItem(t, r, 2, "same time, low ID", start.Add(time.Hour), false)
+	addItem(t, r, 3, "same time, high ID", start.Add(time.Hour), false)
+	addItem(t, r, 4, "sold", start.Add(3*time.Hour), true)
+
+	got := listTitles(t, r, 100, 0)
+	want := []string{"newest", "same time, high ID", "same time, low ID", "oldest"}
+	if !slices.Equal(got, want) {
+		t.Errorf("titles = %q, want %q", got, want)
+	}
+}
+
+// All items have the same time, so only the ID keeps the pages in order.
+func TestList_Pagination(t *testing.T) {
+	r := newTestRepository(t)
+	created := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, id := range []int{4, 1, 7, 3, 6, 2, 5} {
+		addItem(t, r, id, fmt.Sprint(id), created, false)
+	}
+
+	tests := []struct {
+		limit, offset int
+		want          []string
+	}{
+		{3, 0, []string{"7", "6", "5"}},
+		{3, 3, []string{"4", "3", "2"}},
+		{3, 6, []string{"1"}},
+		{3, 7, []string{}},
+		{100, math.MaxInt64, []string{}},
+	}
+	for _, tt := range tests {
+		if got := listTitles(t, r, tt.limit, tt.offset); !slices.Equal(got, tt.want) {
+			t.Errorf("limit %d, offset %d: titles = %q, want %q", tt.limit, tt.offset, got, tt.want)
+		}
+	}
+}
+
+func TestList_Empty(t *testing.T) {
+	r := newTestRepository(t)
+	if got := listTitles(t, r, 20, 0); len(got) != 0 {
+		t.Errorf("titles = %q, want none", got)
+	}
+}
+
+func TestList_CancelledContext(t *testing.T) {
+	r := newTestRepository(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := r.List(ctx, 20, 0); !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want context.Canceled", err)
+	}
+}
+
+func TestCreate(t *testing.T) {
+	r := newTestRepository(t)
+	in := NewItem{SellerID: testSellerID, Title: "Lamp'); DROP TABLE items; --", Description: "Old", Price: "650.5"}
+	got, err := r.Create(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got.ID == "" || got.CreatedAt.IsZero() {
+		t.Errorf("ID = %q, CreatedAt = %v, want both set", got.ID, got.CreatedAt)
+	}
+	want := Item{
+		ID: got.ID, SellerID: in.SellerID, Title: in.Title, Description: in.Description,
+		Price: "650.50", Status: "available", CreatedAt: got.CreatedAt,
+	}
+	if got != want {
+		t.Errorf("item = %+v, want %+v", got, want)
+	}
+
+	listed, err := r.List(context.Background(), 20, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 1 || listed[0].ID != got.ID || !listed[0].CreatedAt.Equal(got.CreatedAt) {
+		t.Errorf("listed = %+v, want only the created item", listed)
+	}
+}
+
+// The largest values that the API accepts must fit in the table.
+func TestCreate_LargestValues(t *testing.T) {
+	r := newTestRepository(t)
+	_, err := r.Create(context.Background(), NewItem{
+		SellerID:    testSellerID,
+		Title:       strings.Repeat("å", 200),
+		Description: strings.Repeat("å", 5000),
+		Price:       "9999999999.99",
+	})
+	if err != nil {
+		t.Error(err)
+	}
+}
+
+func TestCreate_DatabaseError(t *testing.T) {
+	r := newTestRepository(t)
+	_, err := r.Create(context.Background(), NewItem{SellerID: testSellerID, Title: "Lamp", Description: "Old", Price: "0"})
+	if err == nil {
+		t.Error("got no error for a price of 0, want the CHECK rule to refuse it")
+	}
+}

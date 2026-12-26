@@ -10,10 +10,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/sanjay8vsk/minimarket/internal/item"
 )
 
-const testSellerID = "550e8400-e29b-41d4-a716-446655440000"
+const (
+	testSellerID = "550e8400-e29b-41d4-a716-446655440000"
+	testItemID   = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+)
 
 // fakeItems stands in for item.Repository and records what it was given.
 type fakeItems struct {
@@ -24,6 +29,9 @@ type fakeItems struct {
 	list          []item.Item
 	ctx           context.Context
 	limit, offset int
+
+	found item.Item
+	id    string
 }
 
 func (f *fakeItems) Create(_ context.Context, in item.NewItem) (item.Item, error) {
@@ -320,6 +328,133 @@ func TestListItems_PassesRequestContext(t *testing.T) {
 // Invalid input never reaches the database, so this can use a nil pool.
 func TestListItemsRoute(t *testing.T) {
 	rec := getItems(NewRouter(nil), "?limit=0")
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+}
+
+func (f *fakeItems) Get(ctx context.Context, id string) (item.Item, error) {
+	f.calls++
+	f.ctx, f.id = ctx, id
+	return f.found, f.err
+}
+
+// getItemByID sends the request through a router, because Chi reads the ID
+// from the path.
+func getItemByID(ctx context.Context, items itemGetter, id string) *httptest.ResponseRecorder {
+	r := chi.NewRouter()
+	r.Get("/api/v1/items/{id}", getItem(items))
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/items/"+id, nil).WithContext(ctx))
+	return rec
+}
+
+func TestGetItem_Found(t *testing.T) {
+	for _, status := range []string{"available", "sold"} {
+		t.Run(status, func(t *testing.T) {
+			items := &fakeItems{found: item.Item{
+				ID: testItemID, SellerID: testSellerID, Title: "Lamp", Description: "Old", Price: "650.50",
+				Status: status, CreatedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+			}}
+			rec := getItemByID(context.Background(), items, testItemID)
+
+			if rec.Code != http.StatusOK {
+				t.Errorf("status = %d, want %d", rec.Code, http.StatusOK)
+			}
+			if got, want := rec.Header().Get("Content-Type"), "application/json"; got != want {
+				t.Errorf("Content-Type = %q, want %q", got, want)
+			}
+			want := `{"id":"7c9e6679-7425-40de-944b-e07fc1f90ae7",` +
+				`"seller_id":"550e8400-e29b-41d4-a716-446655440000",` +
+				`"title":"Lamp","description":"Old","price":"650.50",` +
+				`"status":"` + status + `","created_at":"2026-01-02T03:04:05Z"}`
+			if got := strings.TrimSpace(rec.Body.String()); got != want {
+				t.Errorf("body = %s\nwant   %s", got, want)
+			}
+			if items.id != testItemID {
+				t.Errorf("ID given to the repository = %q, want %q", items.id, testItemID)
+			}
+		})
+	}
+}
+
+func TestGetItem_UppercaseID(t *testing.T) {
+	rec := getItemByID(context.Background(), &fakeItems{}, strings.ToUpper(testItemID))
+	if rec.Code != http.StatusOK {
+		t.Errorf("status = %d, want %d, body %s", rec.Code, http.StatusOK, rec.Body)
+	}
+}
+
+func TestGetItem_InvalidID(t *testing.T) {
+	tests := []struct{ name, id string }{
+		{"text", "abc"},
+		{"number", "1"},
+		{"no dashes", strings.ReplaceAll(testItemID, "-", "")},
+		{"too short", testItemID[:35]},
+		{"too long", testItemID + "0"},
+		{"not hexadecimal", "z" + testItemID[1:]},
+		{"braces", "%7B" + testItemID + "%7D"},
+		{"newline at the end", testItemID + "%0A"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			items := &fakeItems{}
+			rec := getItemByID(context.Background(), items, tt.id)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+			}
+			if got, want := strings.TrimSpace(rec.Body.String()), `{"error":"id must be a valid UUID"}`; got != want {
+				t.Errorf("body = %s, want %s", got, want)
+			}
+			if items.calls != 0 {
+				t.Error("invalid ID reached the repository")
+			}
+		})
+	}
+}
+
+func TestGetItem_Errors(t *testing.T) {
+	tests := []struct {
+		name     string
+		err      error
+		wantCode int
+		wantBody string
+	}{
+		{"not found", item.ErrNotFound, http.StatusNotFound, `{"error":"item not found"}`},
+		{"database failure", errors.New("secret database detail"), http.StatusInternalServerError, `{"error":"internal server error"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := getItemByID(context.Background(), &fakeItems{err: tt.err}, testItemID)
+
+			if rec.Code != tt.wantCode {
+				t.Errorf("status = %d, want %d", rec.Code, tt.wantCode)
+			}
+			if got, want := rec.Header().Get("Content-Type"), "application/json"; got != want {
+				t.Errorf("Content-Type = %q, want %q", got, want)
+			}
+			if got := strings.TrimSpace(rec.Body.String()); got != tt.wantBody {
+				t.Errorf("body = %s, want %s", got, tt.wantBody)
+			}
+		})
+	}
+}
+
+func TestGetItem_PassesRequestContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	items := &fakeItems{}
+	getItemByID(ctx, items, testItemID)
+
+	if items.ctx == nil || items.ctx.Err() == nil {
+		t.Error("the repository did not get the request context")
+	}
+}
+
+// An invalid ID never reaches the database, so this can use a nil pool.
+func TestGetItemRoute(t *testing.T) {
+	rec := getItems(NewRouter(nil), "/abc")
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
 	}

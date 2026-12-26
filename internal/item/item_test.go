@@ -203,3 +203,78 @@ func TestCreate_DatabaseError(t *testing.T) {
 		t.Error("got no error for a price of 0, want the CHECK rule to refuse it")
 	}
 }
+
+func TestGet(t *testing.T) {
+	r := newTestRepository(t)
+	ctx := context.Background()
+	want, err := r.Create(ctx, NewItem{SellerID: testSellerID, Title: "Lamp", Description: "Old", Price: "650.5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addItem(t, r, 1, "another item", time.Now(), false)
+
+	// PostgreSQL ignores the case of a UUID.
+	for _, id := range []string{want.ID, strings.ToUpper(want.ID)} {
+		got, err := r.Get(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !got.CreatedAt.Equal(want.CreatedAt) {
+			t.Errorf("CreatedAt = %v, want %v", got.CreatedAt, want.CreatedAt)
+		}
+		got.CreatedAt = want.CreatedAt // the times are equal, so compare the rest
+		if got != want {
+			t.Errorf("item = %+v, want %+v", got, want)
+		}
+		if got.Price != "650.50" {
+			t.Errorf("Price = %q, want 650.50", got.Price)
+		}
+	}
+}
+
+func TestGet_Sold(t *testing.T) {
+	r := newTestRepository(t)
+	addItem(t, r, 1, "sold item", time.Now(), true)
+
+	got, err := r.Get(context.Background(), "00000000-0000-0000-0000-000000000001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Title != "sold item" || got.Status != "sold" {
+		t.Errorf("item = %+v, want the sold item", got)
+	}
+}
+
+func TestGet_NotFound(t *testing.T) {
+	r := newTestRepository(t)
+	addItem(t, r, 1, "another item", time.Now(), false)
+
+	got, err := r.Get(context.Background(), "00000000-0000-0000-0000-000000000002")
+	if !errors.Is(err, ErrNotFound) {
+		t.Errorf("error = %v, want ErrNotFound", err)
+	}
+	if got != (Item{}) {
+		t.Errorf("item = %+v, want an empty item", got)
+	}
+}
+
+func TestGet_CancelledContext(t *testing.T) {
+	r := newTestRepository(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := r.Get(ctx, testSellerID); !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want context.Canceled", err)
+	}
+}
+
+// A real database error must not look like a missing item.
+func TestGet_DatabaseError(t *testing.T) {
+	r := newTestRepository(t)
+	if _, err := r.pool.Exec(context.Background(), "DROP TABLE items"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := r.Get(context.Background(), testSellerID)
+	if err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("error = %v, want a database error", err)
+	}
+}

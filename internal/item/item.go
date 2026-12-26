@@ -3,6 +3,7 @@ package item
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -29,6 +30,9 @@ type NewItem struct {
 	Description string
 	Price       string
 }
+
+// ErrNotFound means that no item has the given ID.
+var ErrNotFound = errors.New("item not found")
 
 // Repository reads and writes items.
 type Repository struct {
@@ -75,4 +79,24 @@ func (r *Repository) List(ctx context.Context, limit, offset int) ([]Item, error
 		return nil, fmt.Errorf("list items: %w", err)
 	}
 	return items, nil
+}
+
+// Get returns the item with the given ID, whether it is for sale or sold. It
+// returns ErrNotFound if there is no such item.
+func (r *Repository) Get(ctx context.Context, id string) (Item, error) {
+	const query = `
+    SELECT id::text, seller_id::text, title, description, price::text, status, created_at
+    FROM items
+    WHERE id = $1`
+
+	var it Item
+	err := r.pool.QueryRow(ctx, query, id).
+		Scan(&it.ID, &it.SellerID, &it.Title, &it.Description, &it.Price, &it.Status, &it.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Item{}, ErrNotFound
+	}
+	if err != nil {
+		return Item{}, fmt.Errorf("get item: %w", err)
+	}
+	return it, nil
 }

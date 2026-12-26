@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/sanjay8vsk/minimarket/internal/item"
@@ -154,4 +155,31 @@ func pageParam(query url.Values, name string, fallback int) (int, error) {
 	}
 	n, err := strconv.ParseUint(values[0], 10, 63) // 63 bits always fit in an int64
 	return int(n), err
+}
+
+// itemGetter is the part of item.Repository that getItem needs.
+type itemGetter interface {
+	Get(ctx context.Context, id string) (item.Item, error)
+}
+
+func getItem(items itemGetter) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		if !uuidPattern.MatchString(id) {
+			writeError(w, http.StatusBadRequest, "id must be a valid UUID")
+			return
+		}
+
+		found, err := items.Get(r.Context(), id)
+		if errors.Is(err, item.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "item not found")
+			return
+		}
+		if err != nil {
+			log.Printf("[%s] get item: %v", middleware.GetReqID(r.Context()), err)
+			writeError(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+		writeJSON(w, http.StatusOK, found)
+	}
 }

@@ -7,6 +7,8 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/sanjay8vsk/minimarket/internal/item"
 )
 
 // NewRouter returns the HTTP handler for the API, with the shared middleware
@@ -22,6 +24,8 @@ func NewRouter(pool *pgxpool.Pool) http.Handler {
 
 	r.Get("/health", health)
 	r.Get("/ready", NewReadyHandler(pool))
+
+	r.Post("/api/v1/items", createItem(item.NewRepository(pool)))
 
 	return r
 }

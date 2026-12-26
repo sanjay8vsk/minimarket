@@ -55,6 +55,7 @@ func run() error {
 		Addr:              addr,
 		Handler:           handler.NewRouter(pool),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
 	}
 
 	// ErrServerClosed only means that Shutdown was called, so it is not a failure.

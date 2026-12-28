@@ -6,7 +6,7 @@ A small marketplace REST API built with **Go** and **PostgreSQL**. MiniMarket is
 
 ## Project status
 
-The API currently supports creating, listing, searching, and viewing marketplace items.
+The API currently supports creating, listing, searching, viewing, and purchasing marketplace items.
 
 | Feature | Status |
 |---|---|
@@ -17,7 +17,7 @@ The API currently supports creating, listing, searching, and viewing marketplace
 | List available items with pagination | Complete |
 | Search available items by title | Complete |
 | Get an item by ID | Complete |
-| Purchase an item safely under concurrent requests | Planned |
+| Purchase an item safely under concurrent requests | Complete |
 | Authentication and authorisation | Planned |
 | GitHub Actions CI | Complete |
 
@@ -101,6 +101,7 @@ docker compose down
 | `GET` | `/api/v1/items` | List available items |
 | `GET` | `/api/v1/items/search?q=phone` | Search available items by title |
 | `GET` | `/api/v1/items/{id}` | Get one item, available or sold |
+| `POST` | `/api/v1/items/{id}/buy` | Purchase an available item |
 
 ### Create an item
 
@@ -155,6 +156,25 @@ curl http://localhost:8080/api/v1/items/7c9e6679-7425-40de-944b-e07fc1f90ae7
 
 Replace the example ID with one from the create or list response.
 
+### Purchase an item
+
+```bash
+curl -X POST http://localhost:8080/api/v1/items/7c9e6679-7425-40de-944b-e07fc1f90ae7/buy \
+  -H "Content-Type: application/json" \
+  -d '{
+    "buyer_id": "11111111-2222-4333-8444-555555555555"
+  }'
+```
+
+A successful purchase returns status `200` with the item, and changes the item's status to `sold`.
+
+| Status | Meaning |
+|---|---|
+| `200` | Purchase successful |
+| `400` | Invalid request or buyer is the seller |
+| `404` | Item does not exist |
+| `409` | Item has already been sold |
+
 ### Errors
 
 Errors on the item endpoints are JSON, such as `{"error":"title is required"}`.
@@ -163,6 +183,7 @@ Errors on the item endpoints are JSON, such as `{"error":"title is required"}`.
 |---|---|
 | `400` | The input is not valid |
 | `404` | There is no item with this ID |
+| `409` | The item has already been sold (purchase endpoint) |
 | `500` | Unexpected error. Details are written to the server log only |
 
 ## Running tests
@@ -195,6 +216,7 @@ Each PostgreSQL test runs the migration in its own temporary schema and deletes 
 - **Parameterized SQL:** user input is always sent as query parameters and is never added to the SQL text.
 - **Exact prices:** prices are stored as PostgreSQL `NUMERIC(12,2)` and sent as strings.
 - **Database constraints:** the schema enforces positive prices and valid combinations of status and buyer.
+- **Safe purchases:** each purchase runs in a PostgreSQL transaction. `SELECT ... FOR UPDATE` locks the item row until the transaction finishes, so competing buyers wait and then see the updated status. This prevents more than one buyer from successfully purchasing the same item. An integration test sends 50 simultaneous purchase requests for one item against a real PostgreSQL database and verifies exactly one success and 49 conflicts.
 - **Stable ordering:** list and search sort by creation time, then by ID, so items with the same time always keep the same order.
 - **Literal search text:** `%`, `_`, and `\` are escaped, so a search for `100%` does not match `100 kr`.
 - **Separate layers:** handlers depend on small interfaces, so they can be tested without a database. The SQL is tested against a real PostgreSQL.
@@ -204,8 +226,7 @@ Each PostgreSQL test runs the migration in its own temporary schema and deletes 
 
 ## Current limitations
 
-- Items cannot be purchased yet. This is the next major feature: a PostgreSQL transaction, with concurrency tests to verify that an item cannot be sold more than once.
-- There is no login, so a client can send any `seller_id`.
+- There is no login, so clients can currently submit arbitrary `seller_id` and `buyer_id` values. The self-purchase check is not an authentication or authorisation boundary.
 - Search reads every item, so it would need an index for a large marketplace.
 - The credentials in the Compose file are for local development only.
 

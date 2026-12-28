@@ -1,5 +1,7 @@
 # MiniMarket
 
+![CI](https://github.com/sanjay8vsk/minimarket/actions/workflows/ci.yml/badge.svg)
+
 A small marketplace REST API built with **Go** and **PostgreSQL**. MiniMarket is a learning project focused on building reliable API endpoints, relational data modelling, input validation, and safe database operations.
 
 ## Project status
@@ -17,7 +19,7 @@ The API currently supports creating, listing, searching, and viewing marketplace
 | Get an item by ID | Complete |
 | Purchase an item safely under concurrent requests | Planned |
 | Authentication and authorisation | Planned |
-| GitHub Actions CI | Planned |
+| GitHub Actions CI | Complete |
 
 ## Technology stack
 
@@ -204,7 +206,6 @@ Each PostgreSQL test runs the migration in its own temporary schema and deletes 
 
 - Items cannot be purchased yet. This is the next major feature: a PostgreSQL transaction, with concurrency tests to verify that an item cannot be sold more than once.
 - There is no login, so a client can send any `seller_id`.
-- Tests are not run automatically yet.
 - Search reads every item, so it would need an index for a large marketplace.
 - The credentials in the Compose file are for local development only.
 

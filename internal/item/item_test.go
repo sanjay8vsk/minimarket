@@ -278,3 +278,97 @@ func TestGet_DatabaseError(t *testing.T) {
 		t.Errorf("error = %v, want a database error", err)
 	}
 }
+
+func searchTitles(t *testing.T, r *Repository, text string, limit, offset int) []string {
+	t.Helper()
+	items, err := r.Search(context.Background(), text, limit, offset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	titles := []string{}
+	for _, it := range items {
+		titles = append(titles, it.Title)
+	}
+	return titles
+}
+
+func TestSearch_Matching(t *testing.T) {
+	r := newTestRepository(t)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i, title := range []string{
+		"iPhone 15", "Phone case", "Old PHONE", "Lamp", "SÄNG 90 cm",
+		"100% wool", "100 kr coin", "a_b cable", "aXb cable", `back\slash`,
+	} {
+		addItem(t, r, i+1, title, start.Add(time.Duration(i)*time.Hour), false)
+	}
+	addItem(t, r, 99, "Sold phone", start.Add(99*time.Hour), true)
+
+	tests := []struct {
+		name, text string
+		want       []string
+	}{
+		{"start, middle and end of the title, newest first", "phone", []string{"Old PHONE", "Phone case", "iPhone 15"}},
+		{"upper case", "PHONE", []string{"Old PHONE", "Phone case", "iPhone 15"}},
+		{"part of two words", "one c", []string{"Phone case"}},
+		{"Swedish letters", "säng", []string{"SÄNG 90 cm"}},
+		{"percent sign", "100%", []string{"100% wool"}},
+		{"only a percent sign", "%", []string{"100% wool"}},
+		{"underscore", "a_b", []string{"a_b cable"}},
+		{"backslash", `k\s`, []string{`back\slash`}},
+		{"SQL", "'; DROP TABLE items; --", []string{}},
+		{"text that is only in the description", "test", []string{}},
+		{"no match", "bicycle", []string{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := searchTitles(t, r, tt.text, 100, 0); !slices.Equal(got, tt.want) {
+				t.Errorf("titles = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// All items have the same time, so only the ID keeps the pages in order.
+func TestSearch_Pagination(t *testing.T) {
+	r := newTestRepository(t)
+	created := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, id := range []int{4, 1, 5, 3, 2} {
+		addItem(t, r, id, fmt.Sprintf("phone %d", id), created, false)
+		addItem(t, r, id+10, "lamp", created, false)
+	}
+
+	tests := []struct {
+		limit, offset int
+		want          []string
+	}{
+		{2, 0, []string{"phone 5", "phone 4"}},
+		{2, 2, []string{"phone 3", "phone 2"}},
+		{2, 4, []string{"phone 1"}},
+		{2, 5, []string{}},
+		{100, math.MaxInt64, []string{}},
+	}
+	for _, tt := range tests {
+		if got := searchTitles(t, r, "phone", tt.limit, tt.offset); !slices.Equal(got, tt.want) {
+			t.Errorf("limit %d, offset %d: titles = %q, want %q", tt.limit, tt.offset, got, tt.want)
+		}
+	}
+}
+
+func TestSearch_CancelledContext(t *testing.T) {
+	r := newTestRepository(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := r.Search(ctx, "phone", 20, 0); !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want context.Canceled", err)
+	}
+}
+
+func TestSearch_DatabaseError(t *testing.T) {
+	r := newTestRepository(t)
+	if _, err := r.pool.Exec(context.Background(), "DROP TABLE items"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Search(context.Background(), "phone", 20, 0); err == nil {
+		t.Error("got no error, want a database error")
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -99,4 +100,29 @@ func (r *Repository) Get(ctx context.Context, id string) (Item, error) {
 		return Item{}, fmt.Errorf("get item: %w", err)
 	}
 	return it, nil
+}
+
+// likeEscaper turns the special characters of LIKE into normal text, so that a
+// search for "100%" finds exactly that.
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+// Search returns items that are for sale and have the text anywhere in their
+// title. It ignores upper and lower case. The order is the same as in List.
+func (r *Repository) Search(ctx context.Context, text string, limit, offset int) ([]Item, error) {
+	const query = `
+    SELECT id::text, seller_id::text, title, description, price::text, status, created_at
+    FROM items
+    WHERE status = 'available' AND title ILIKE $1
+    ORDER BY created_at DESC, items.id DESC
+    LIMIT $2 OFFSET $3`
+
+	rows, err := r.pool.Query(ctx, query, "%"+likeEscaper.Replace(text)+"%", limit, offset)
+	if err != nil {
+		return nil, fmt.Errorf("search items: %w", err)
+	}
+	items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Item])
+	if err != nil {
+		return nil, fmt.Errorf("search items: %w", err)
+	}
+	return items, nil
 }

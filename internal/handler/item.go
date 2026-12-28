@@ -183,3 +183,53 @@ func getItem(items itemGetter) http.HandlerFunc {
 		writeJSON(w, http.StatusOK, found)
 	}
 }
+
+// itemSearcher is the part of item.Repository that searchItems needs.
+type itemSearcher interface {
+	Search(ctx context.Context, text string, limit, offset int) ([]item.Item, error)
+}
+
+func searchItems(items itemSearcher) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		limit, offset, err := parsePage(r.URL.RawQuery)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		text, err := parseSearchText(r.URL.Query())
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+
+		found, err := items.Search(r.Context(), text, limit, offset)
+		if err != nil {
+			log.Printf("[%s] search items: %v", middleware.GetReqID(r.Context()), err)
+			writeError(w, http.StatusInternalServerError, "internal server error")
+			return
+		}
+		if found == nil {
+			found = []item.Item{} // a nil slice would become null in JSON
+		}
+		writeJSON(w, http.StatusOK, found)
+	}
+}
+
+// parseSearchText reads q from the query string and trims it.
+func parseSearchText(query url.Values) (string, error) {
+	if len(query["q"]) > 1 {
+		return "", errors.New("q must be given only once")
+	}
+	text := strings.TrimSpace(query.Get("q"))
+
+	switch {
+	case text == "":
+		return "", errors.New("q is required")
+	case !utf8.ValidString(text) || strings.ContainsRune(text, 0):
+		// PostgreSQL would refuse this text with an error.
+		return "", errors.New("q must be valid text")
+	case utf8.RuneCountInString(text) > maxTitleLength:
+		return "", errors.New("q must not be longer than 200 characters")
+	}
+	return text, nil
+}

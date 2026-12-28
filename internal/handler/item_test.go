@@ -32,6 +32,7 @@ type fakeItems struct {
 
 	found item.Item
 	id    string
+	text  string
 }
 
 func (f *fakeItems) Create(_ context.Context, in item.NewItem) (item.Item, error) {
@@ -457,5 +458,138 @@ func TestGetItemRoute(t *testing.T) {
 	rec := getItems(NewRouter(nil), "/abc")
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+}
+
+func (f *fakeItems) Search(ctx context.Context, text string, limit, offset int) ([]item.Item, error) {
+	f.calls++
+	f.ctx, f.text, f.limit, f.offset = ctx, text, limit, offset
+	return f.list, f.err
+}
+
+func TestSearchItems_Query(t *testing.T) {
+	tests := []struct {
+		name, query           string
+		wantText              string
+		wantLimit, wantOffset int
+	}{
+		{"defaults", "?q=phone", "phone", 20, 0},
+		{"page", "?q=phone&limit=5&offset=10", "phone", 5, 10},
+		{"spaces are trimmed", "?q=%20%20phone%20case+", "phone case", 20, 0},
+		{"special characters", "?q=100%25_%5C%26", `100%_\&`, 20, 0},
+		{"200 characters", "?q=" + strings.Repeat("%C3%A5", 200), strings.Repeat("å", 200), 20, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			items := &fakeItems{}
+			rec := getItems(searchItems(items), "/search"+tt.query)
+
+			if rec.Code != http.StatusOK {
+				t.Errorf("status = %d, want %d, body %s", rec.Code, http.StatusOK, rec.Body)
+			}
+			if items.text != tt.wantText {
+				t.Errorf("text = %q, want %q", items.text, tt.wantText)
+			}
+			if items.limit != tt.wantLimit || items.offset != tt.wantOffset {
+				t.Errorf("limit, offset = %d, %d, want %d, %d", items.limit, items.offset, tt.wantLimit, tt.wantOffset)
+			}
+		})
+	}
+}
+
+func TestSearchItems_InvalidInput(t *testing.T) {
+	tests := []struct{ name, query, wantError string }{
+		{"missing q", "", "q is required"},
+		{"empty q", "?q=", "q is required"},
+		{"blank q", "?q=%20%09%0A", "q is required"},
+		{"wrong case", "?Q=phone", "q is required"},
+		{"two values", "?q=phone&q=lamp", "q must be given only once"},
+		{"201 characters", "?q=" + strings.Repeat("%C3%A5", 201), "q must not be longer than 200 characters"},
+		{"null character", "?q=a%00b", "q must be valid text"},
+		{"broken UTF-8", "?q=%FF", "q must be valid text"},
+		{"broken query string", "?q=%zz", "query string is not valid"},
+		{"limit too large", "?q=phone&limit=101", "limit must be a whole number from 1 to 100"},
+		{"negative offset", "?q=phone&offset=-1", "offset must be a whole number of 0 or more"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			items := &fakeItems{}
+			rec := getItems(searchItems(items), "/search"+tt.query)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+			}
+			if got, want := strings.TrimSpace(rec.Body.String()), `{"error":"`+tt.wantError+`"}`; got != want {
+				t.Errorf("body = %s, want %s", got, want)
+			}
+			if items.calls != 0 {
+				t.Error("invalid input reached the repository")
+			}
+		})
+	}
+}
+
+func TestSearchItems_Response(t *testing.T) {
+	lamp := item.Item{
+		ID: testItemID, SellerID: testSellerID, Title: "Lamp", Description: "Old", Price: "5.00",
+		Status: "available", CreatedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+	}
+	tests := []struct {
+		name     string
+		items    *fakeItems
+		wantCode int
+		wantBody string
+	}{
+		{"match", &fakeItems{list: []item.Item{lamp}}, http.StatusOK,
+			`[{"id":"7c9e6679-7425-40de-944b-e07fc1f90ae7",` +
+				`"seller_id":"550e8400-e29b-41d4-a716-446655440000",` +
+				`"title":"Lamp","description":"Old","price":"5.00",` +
+				`"status":"available","created_at":"2026-01-02T03:04:05Z"}]`},
+		{"no match", &fakeItems{list: nil}, http.StatusOK, `[]`},
+		{"database failure", &fakeItems{err: errors.New("secret database detail")},
+			http.StatusInternalServerError, `{"error":"internal server error"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := getItems(searchItems(tt.items), "/search?q=lamp")
+
+			if rec.Code != tt.wantCode {
+				t.Errorf("status = %d, want %d", rec.Code, tt.wantCode)
+			}
+			if got, want := rec.Header().Get("Content-Type"), "application/json"; got != want {
+				t.Errorf("Content-Type = %q, want %q", got, want)
+			}
+			if got := strings.TrimSpace(rec.Body.String()); got != tt.wantBody {
+				t.Errorf("body = %s\nwant   %s", got, tt.wantBody)
+			}
+		})
+	}
+}
+
+func TestSearchItems_PassesRequestContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	items := &fakeItems{}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/items/search?q=phone", nil).WithContext(ctx)
+	searchItems(items).ServeHTTP(httptest.NewRecorder(), req)
+
+	if items.ctx == nil || items.ctx.Err() == nil {
+		t.Error("the repository did not get the request context")
+	}
+}
+
+// The search path also fits /items/{id}, so this checks that each request gets
+// to the right handler. Invalid input never reaches the database, so the pool
+// can be nil.
+func TestSearchItemsRoute(t *testing.T) {
+	tests := []struct{ path, wantError string }{
+		{"/search", "q is required"},
+		{"/searching", "id must be a valid UUID"},
+	}
+	for _, tt := range tests {
+		rec := getItems(NewRouter(nil), tt.path)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), tt.wantError) {
+			t.Errorf("%s: got %d %s, want 400 with %q", tt.path, rec.Code, rec.Body, tt.wantError)
+		}
 	}
 }

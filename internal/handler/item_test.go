@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -33,6 +34,7 @@ type fakeItems struct {
 	found item.Item
 	id    string
 	text  string
+	buyer string
 }
 
 func (f *fakeItems) Create(_ context.Context, in item.NewItem) (item.Item, error) {
@@ -591,5 +593,127 @@ func TestSearchItemsRoute(t *testing.T) {
 		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), tt.wantError) {
 			t.Errorf("%s: got %d %s, want 400 with %q", tt.path, rec.Code, rec.Body, tt.wantError)
 		}
+	}
+}
+
+const testBuyerID = "11111111-2222-4333-8444-555555555555"
+
+func (f *fakeItems) Buy(ctx context.Context, id, buyerID string) (item.Item, error) {
+	f.calls++
+	f.ctx, f.id, f.buyer = ctx, id, buyerID
+	return f.found, f.err
+}
+
+func buyItemByID(ctx context.Context, items itemBuyer, id, body string) *httptest.ResponseRecorder {
+	r := chi.NewRouter()
+	r.Post("/api/v1/items/{id}/buy", buyItem(items))
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/items/"+id+"/buy", strings.NewReader(body))
+	r.ServeHTTP(rec, req.WithContext(ctx))
+	return rec
+}
+
+func TestBuyItem_Success(t *testing.T) {
+	items := &fakeItems{found: item.Item{
+		ID: testItemID, SellerID: testSellerID, Title: "Lamp", Description: "Old", Price: "650.50",
+		Status: "sold", CreatedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+	}}
+	rec := buyItemByID(context.Background(), items, testItemID, `{"buyer_id":"`+testBuyerID+`"}`)
+
+	if rec.Code != http.StatusOK {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if got, want := rec.Header().Get("Content-Type"), "application/json"; got != want {
+		t.Errorf("Content-Type = %q, want %q", got, want)
+	}
+	want := `{"id":"7c9e6679-7425-40de-944b-e07fc1f90ae7",` +
+		`"seller_id":"550e8400-e29b-41d4-a716-446655440000",` +
+		`"title":"Lamp","description":"Old","price":"650.50",` +
+		`"status":"sold","created_at":"2026-01-02T03:04:05Z"}`
+	if got := strings.TrimSpace(rec.Body.String()); got != want {
+		t.Errorf("body = %s\nwant   %s", got, want)
+	}
+	if items.id != testItemID || items.buyer != testBuyerID {
+		t.Errorf("repository got item %q and buyer %q, want %q and %q", items.id, items.buyer, testItemID, testBuyerID)
+	}
+}
+
+func TestBuyItem_InvalidInput(t *testing.T) {
+	valid := `{"buyer_id":"` + testBuyerID + `"}`
+	tests := []struct{ name, id, body, want string }{
+		{"invalid item ID", "abc", valid, "id must be a valid UUID"},
+		{"empty body", testItemID, ``, "request body must be a single valid JSON object"},
+		{"invalid JSON", testItemID, `{`, "request body must be a single valid JSON object"},
+		{"two objects", testItemID, valid + valid, "request body must be a single valid JSON object"},
+		{"missing buyer", testItemID, `{}`, "buyer_id is required"},
+		{"null buyer", testItemID, `{"buyer_id":null}`, "buyer_id is required"},
+		{"invalid buyer", testItemID, `{"buyer_id":"abc"}`, "buyer_id must be a valid UUID"},
+		{"buyer with newline", testItemID, `{"buyer_id":"` + testBuyerID + `\n"}`, "buyer_id must be a valid UUID"},
+		{"buyer is a number", testItemID, `{"buyer_id":1}`, "buyer_id has the wrong JSON type"},
+		{"unknown field", testItemID, `{"buyer_id":"` + testBuyerID + `","price":"1"}`, `unknown field \"price\"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			items := &fakeItems{}
+			rec := buyItemByID(context.Background(), items, tt.id, tt.body)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+			}
+			if got, want := strings.TrimSpace(rec.Body.String()), `{"error":"`+tt.want+`"}`; got != want {
+				t.Errorf("body = %s, want %s", got, want)
+			}
+			if items.calls != 0 {
+				t.Error("invalid input reached the repository")
+			}
+		})
+	}
+}
+
+func TestBuyItem_Errors(t *testing.T) {
+	tests := []struct {
+		name     string
+		err      error
+		wantCode int
+		wantBody string
+	}{
+		{"not found", item.ErrNotFound, http.StatusNotFound, `{"error":"item not found"}`},
+		{"already sold", item.ErrAlreadySold, http.StatusConflict, `{"error":"item has already been sold"}`},
+		{"own item", item.ErrOwnItem, http.StatusBadRequest, `{"error":"buyer_id must not be the seller"}`},
+		{"database failure", errors.New("secret database detail"), http.StatusInternalServerError, `{"error":"internal server error"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The repository adds text to its errors, so wrap them here too.
+			items := &fakeItems{err: fmt.Errorf("buy item: %w", tt.err)}
+			rec := buyItemByID(context.Background(), items, testItemID, `{"buyer_id":"`+testBuyerID+`"}`)
+
+			if rec.Code != tt.wantCode {
+				t.Errorf("status = %d, want %d", rec.Code, tt.wantCode)
+			}
+			if got := strings.TrimSpace(rec.Body.String()); got != tt.wantBody {
+				t.Errorf("body = %s, want %s", got, tt.wantBody)
+			}
+		})
+	}
+}
+
+func TestBuyItem_PassesRequestContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	items := &fakeItems{}
+	buyItemByID(ctx, items, testItemID, `{"buyer_id":"`+testBuyerID+`"}`)
+
+	if items.ctx == nil || items.ctx.Err() == nil {
+		t.Error("the repository did not get the request context")
+	}
+}
+
+// An invalid ID never reaches the database, so this can use a nil pool.
+func TestBuyItemRoute(t *testing.T) {
+	rec := httptest.NewRecorder()
+	NewRouter(nil).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/items/abc/buy", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
 	}
 }

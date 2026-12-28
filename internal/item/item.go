@@ -32,8 +32,14 @@ type NewItem struct {
 	Price       string
 }
 
-// ErrNotFound means that no item has the given ID.
-var ErrNotFound = errors.New("item not found")
+var (
+	// ErrNotFound means that no item has the given ID.
+	ErrNotFound = errors.New("item not found")
+	// ErrAlreadySold means that the item already has a buyer.
+	ErrAlreadySold = errors.New("item already sold")
+	// ErrOwnItem means that the buyer is the seller of the item.
+	ErrOwnItem = errors.New("buyer is the seller")
+)
 
 // Repository reads and writes items.
 type Repository struct {
@@ -125,4 +131,46 @@ func (r *Repository) Search(ctx context.Context, text string, limit, offset int)
 		return nil, fmt.Errorf("search items: %w", err)
 	}
 	return items, nil
+}
+
+// Buy sells the item to the buyer and returns the sold item. It returns
+// ErrNotFound, ErrAlreadySold or ErrOwnItem if the item cannot be bought.
+func (r *Repository) Buy(ctx context.Context, id, buyerID string) (Item, error) {
+	// FOR UPDATE locks the row until the transaction ends. Another buyer of the
+	// same item waits here, and then sees the status that this buyer saved.
+	const lockQuery = `
+    SELECT status, seller_id = $2
+    FROM items
+    WHERE id = $1
+    FOR UPDATE`
+
+	const sellQuery = `
+    UPDATE items
+    SET status = 'sold', buyer_id = $2
+    WHERE id = $1
+    RETURNING id::text, seller_id::text, title, description, price::text, status, created_at`
+
+	var it Item
+	// BeginFunc commits if the function returns nil, and rolls back if not.
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		var status string
+		var ownItem bool
+		err := tx.QueryRow(ctx, lockQuery, id, buyerID).Scan(&status, &ownItem)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return ErrNotFound
+		case err != nil:
+			return err
+		case status != "available":
+			return ErrAlreadySold
+		case ownItem:
+			return ErrOwnItem
+		}
+		return tx.QueryRow(ctx, sellQuery, id, buyerID).
+			Scan(&it.ID, &it.SellerID, &it.Title, &it.Description, &it.Price, &it.Status, &it.CreatedAt)
+	})
+	if err != nil {
+		return Item{}, fmt.Errorf("buy item: %w", err)
+	}
+	return it, nil
 }

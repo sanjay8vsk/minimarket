@@ -17,11 +17,16 @@ import (
 
 const testSellerID = "550e8400-e29b-41d4-a716-446655440000"
 
-// newTestRepository returns a repository for a new, empty schema in the
-// database at TEST_DATABASE_URL. The schema is deleted when the test ends.
-// These tests need a real PostgreSQL, because it does the filtering, ordering
-// and paging.
 func newTestRepository(t *testing.T) *Repository {
+	t.Helper()
+	return NewRepository(NewTestPool(t))
+}
+
+// NewTestPool returns a pool for a new, empty schema in the database at
+// TEST_DATABASE_URL. The schema is deleted when the test ends. These tests need
+// a real PostgreSQL, because it does the filtering, ordering, paging and
+// locking. The name is exported for buy_test.go, which is in package item_test.
+func NewTestPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	databaseURL := os.Getenv("TEST_DATABASE_URL")
 	if databaseURL == "" {
@@ -51,6 +56,7 @@ func newTestRepository(t *testing.T) *Repository {
 	// Every connection in the pool starts with this setting. The public schema
 	// is left out, so SQL can reach the normal tables only if it names public.
 	config.ConnConfig.RuntimeParams["search_path"] = schema
+	config.MaxConns = 52 // buy_test.go uses this many at the same time
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +70,7 @@ func newTestRepository(t *testing.T) *Repository {
 	if _, err := pool.Exec(ctx, string(migration)); err != nil {
 		t.Fatalf("run migration: %v", err)
 	}
-	return NewRepository(pool)
+	return pool
 }
 
 // addItem inserts an item with a chosen ID and time, which Create does not
@@ -370,5 +376,134 @@ func TestSearch_DatabaseError(t *testing.T) {
 	}
 	if _, err := r.Search(context.Background(), "phone", 20, 0); err == nil {
 		t.Error("got no error, want a database error")
+	}
+}
+
+const (
+	testItemID   = "00000000-0000-0000-0000-000000000001" // addItem with ID 1
+	testBuyerID  = "11111111-2222-4333-8444-555555555555"
+	otherBuyerID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+)
+
+// checkSale reads the row directly, because Item has no buyer. An empty
+// wantBuyer means that the item has no buyer.
+func checkSale(t *testing.T, r *Repository, id, wantStatus, wantBuyer string) {
+	t.Helper()
+	var status, buyer string
+	err := r.pool.QueryRow(context.Background(),
+		"SELECT status, COALESCE(buyer_id::text, '') FROM items WHERE id = $1", id).Scan(&status, &buyer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != wantStatus || buyer != wantBuyer {
+		t.Errorf("item %s: status = %q, buyer = %q, want %q, %q", id, status, buyer, wantStatus, wantBuyer)
+	}
+}
+
+func TestBuy(t *testing.T) {
+	r := newTestRepository(t)
+	ctx := context.Background()
+	want, err := r.Create(ctx, NewItem{SellerID: testSellerID, Title: "Lamp", Description: "Old", Price: "650.5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addItem(t, r, 1, "another item", time.Now(), false)
+
+	got, err := r.Buy(ctx, want.ID, testBuyerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.CreatedAt.Equal(want.CreatedAt) {
+		t.Errorf("CreatedAt = %v, want %v", got.CreatedAt, want.CreatedAt)
+	}
+	got.CreatedAt = want.CreatedAt // the times are equal, so compare the rest
+	want.Status = "sold"
+	if got != want {
+		t.Errorf("item = %+v, want %+v", got, want)
+	}
+	checkSale(t, r, want.ID, "sold", testBuyerID)
+	checkSale(t, r, testItemID, "available", "")
+}
+
+func TestBuy_AlreadySold(t *testing.T) {
+	r := newTestRepository(t)
+	addItem(t, r, 1, "item", time.Now(), false)
+	if _, err := r.Buy(context.Background(), testItemID, testBuyerID); err != nil {
+		t.Fatal(err)
+	}
+
+	// The same buyer and the seller get the same answer as anyone else.
+	for _, buyer := range []string{otherBuyerID, testBuyerID, testSellerID} {
+		got, err := r.Buy(context.Background(), testItemID, buyer)
+		if !errors.Is(err, ErrAlreadySold) {
+			t.Errorf("buyer %s: error = %v, want ErrAlreadySold", buyer, err)
+		}
+		if got != (Item{}) {
+			t.Errorf("buyer %s: item = %+v, want an empty item", buyer, got)
+		}
+	}
+	checkSale(t, r, testItemID, "sold", testBuyerID)
+}
+
+func TestBuy_OwnItem(t *testing.T) {
+	r := newTestRepository(t)
+	addItem(t, r, 1, "item", time.Now(), false)
+
+	// PostgreSQL ignores the case of a UUID.
+	for _, buyer := range []string{testSellerID, strings.ToUpper(testSellerID)} {
+		if _, err := r.Buy(context.Background(), testItemID, buyer); !errors.Is(err, ErrOwnItem) {
+			t.Errorf("buyer %s: error = %v, want ErrOwnItem", buyer, err)
+		}
+	}
+	checkSale(t, r, testItemID, "available", "")
+}
+
+func TestBuy_NotFound(t *testing.T) {
+	r := newTestRepository(t)
+	if _, err := r.Buy(context.Background(), testItemID, testBuyerID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("error = %v, want ErrNotFound", err)
+	}
+}
+
+// A buyer who gives up while waiting for the lock must not buy the item, and
+// must not stop the next buyer.
+func TestBuy_CancelledWhileWaiting(t *testing.T) {
+	r := newTestRepository(t)
+	addItem(t, r, 1, "item", time.Now(), false)
+
+	tx, err := r.pool.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(context.Background(), "SELECT 1 FROM items FOR UPDATE"); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := r.Buy(ctx, testItemID, testBuyerID); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("error = %v, want context.DeadlineExceeded", err)
+	}
+	if err := tx.Rollback(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	checkSale(t, r, testItemID, "available", "")
+
+	if _, err := r.Buy(context.Background(), testItemID, otherBuyerID); err != nil {
+		t.Errorf("next buyer: %v", err)
+	}
+	checkSale(t, r, testItemID, "sold", otherBuyerID)
+}
+
+// A real database error must not look like one of the known errors.
+func TestBuy_DatabaseError(t *testing.T) {
+	r := newTestRepository(t)
+	if _, err := r.pool.Exec(context.Background(), "DROP TABLE items"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := r.Buy(context.Background(), testItemID, testBuyerID)
+	if err == nil || errors.Is(err, ErrNotFound) || errors.Is(err, ErrAlreadySold) || errors.Is(err, ErrOwnItem) {
+		t.Errorf("error = %v, want a database error", err)
 	}
 }

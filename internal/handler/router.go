@@ -30,6 +30,7 @@ func NewRouter(pool *pgxpool.Pool) http.Handler {
 	r.Post("/api/v1/items", createItem(items))
 	r.Get("/api/v1/items/search", searchItems(items))
 	r.Get("/api/v1/items/{id}", getItem(items))
+	r.Post("/api/v1/items/{id}/buy", buyItem(items))
 
 	return r
 }

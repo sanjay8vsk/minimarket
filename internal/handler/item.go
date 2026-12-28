@@ -233,3 +233,50 @@ func parseSearchText(query url.Values) (string, error) {
 	}
 	return text, nil
 }
+
+// itemBuyer is the part of item.Repository that buyItem needs.
+type itemBuyer interface {
+	Buy(ctx context.Context, id, buyerID string) (item.Item, error)
+}
+
+type buyItemRequest struct {
+	BuyerID string `json:"buyer_id"`
+}
+
+func buyItem(items itemBuyer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		if !uuidPattern.MatchString(id) {
+			writeError(w, http.StatusBadRequest, "id must be a valid UUID")
+			return
+		}
+		var req buyItemRequest
+		if err := readJSON(w, r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if req.BuyerID == "" {
+			writeError(w, http.StatusBadRequest, "buyer_id is required")
+			return
+		}
+		if !uuidPattern.MatchString(req.BuyerID) {
+			writeError(w, http.StatusBadRequest, "buyer_id must be a valid UUID")
+			return
+		}
+
+		sold, err := items.Buy(r.Context(), id, req.BuyerID)
+		switch {
+		case errors.Is(err, item.ErrNotFound):
+			writeError(w, http.StatusNotFound, "item not found")
+		case errors.Is(err, item.ErrAlreadySold):
+			writeError(w, http.StatusConflict, "item has already been sold")
+		case errors.Is(err, item.ErrOwnItem):
+			writeError(w, http.StatusBadRequest, "buyer_id must not be the seller")
+		case err != nil:
+			log.Printf("[%s] %v", middleware.GetReqID(r.Context()), err)
+			writeError(w, http.StatusInternalServerError, "internal server error")
+		default:
+			writeJSON(w, http.StatusOK, sold)
+		}
+	}
+}
